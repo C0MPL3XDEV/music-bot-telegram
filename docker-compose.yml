@@ -7,6 +7,14 @@ services:
       - .env
     environment:
       DOWNLOAD_DIR: "/downloads"
+      DISPLAY: ":99"
+      # Un solo Chromium alla volta: la verifica Turnstile viene riusata per
+      # ~15 min, quindi non serve piu' di un browser e su un VPS da 4 GB
+      # due istanze in parallelo rischiano l'OOM.
+      TS_MAX_CONCURRENT_BROWSERS: "1"
+    # Chromium (usato dal solver Turnstile) crasha con i 64 MB di /dev/shm
+    # di default di Docker.
+    shm_size: "1gb"
     volumes:
       - ./data/mornye:/root/.mornye
       - ./data/downloads:/downloads
