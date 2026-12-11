@@ -10,3 +10,14 @@ services:
     volumes:
       - ./data/mornye:/root/.mornye
       - ./data/downloads:/downloads
+    networks:
+      - default
+      # Decommenta sotto (e nella sezione networks) per collegarti alla rete di cobold-warp-1:
+      # - warp_net
+
+networks:
+  default:
+    driver: bridge
+  # warp_net:
+  #   external: true
+  #   name: cobold_default   # <-- sostituisci col nome reale della rete di cobold-warp-1
