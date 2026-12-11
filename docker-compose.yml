@@ -1,0 +1,12 @@
+services:
+  bot:
+    build: .
+    container_name: mornye-music-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DOWNLOAD_DIR: "/downloads"
+    volumes:
+      - ./data/mornye:/root/.mornye
+      - ./data/downloads:/downloads
