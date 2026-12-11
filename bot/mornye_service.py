@@ -211,11 +211,26 @@ class MornyeService:
     # Ricerca per titolo (Brani)
     # ------------------------------------------------------------------
     async def search(self, query: str, limit: int = 8) -> List[SearchItem]:
-        """Cerca brani per titolo/artista tramite API pubblica Deezer."""
+        """
+        Cerca brani per titolo/artista:
+        1. Deezer public API (connessione diretta, perché Deezer blocca IP WARP con 403)
+        2. Fallback automatico su iTunes Search API (Apple Music)
+        """
+        try:
+            items = await self._search_deezer(query, limit=limit)
+            if items:
+                return items
+        except Exception as exc:
+            logger.warning("Ricerca Deezer fallita (%s), uso fallback iTunes...", exc)
+
+        return await self._search_itunes(query, limit=limit)
+
+    async def _search_deezer(self, query: str, limit: int = 8) -> List[SearchItem]:
         url = "https://api.deezer.com/search/track"
         results: List[SearchItem] = []
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        # trust_env=False evita che api.deezer.com passi dal proxy WARP (che riceve 403)
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
             resp = await client.get(url, params={"q": query, "limit": limit})
             resp.raise_for_status()
             data = resp.json()
@@ -235,6 +250,37 @@ class MornyeService:
                     duration_sec=int(entry.get("duration") or 0),
                     cover_url=str(cover),
                     source="deezer",
+                )
+            )
+        return results
+
+    async def _search_itunes(self, query: str, limit: int = 8) -> List[SearchItem]:
+        url = "https://itunes.apple.com/search"
+        results: List[SearchItem] = []
+
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            resp = await client.get(
+                url,
+                params={"term": query, "entity": "song", "limit": limit},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        for entry in data.get("results", []):
+            track_url = str(entry.get("trackViewUrl") or "")
+            if not track_url:
+                continue
+            results.append(
+                SearchItem(
+                    id=str(entry.get("trackId", "")),
+                    title=str(entry.get("trackName", "Senza titolo")),
+                    artist=str(entry.get("artistName", "Artista sconosciuto")),
+                    album=str(entry.get("collectionName", "")),
+                    item_type="track",
+                    url=track_url,
+                    duration_sec=int((entry.get("trackTimeMillis") or 0) // 1000),
+                    cover_url=str(entry.get("artworkUrl100") or ""),
+                    source="itunes",
                 )
             )
         return results
