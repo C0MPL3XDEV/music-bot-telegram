@@ -374,32 +374,29 @@ def build_router(
     # ------------------------------------------------------------------
     # Gestione Estensioni Mornye-Extension
     # ------------------------------------------------------------------
-    @router.message(Command("extensions"))
-    async def cmd_extensions(message: Message) -> None:
-        user_id = message.from_user.id if message.from_user else None
-        if not _authorized(user_id):
-            return
-
-        wait_msg = await message.answer("🧩 Carico il catalogo da <b>Mornye-Extension</b>...")
+    async def _extensions_view(
+        user_id: Optional[int],
+    ) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+        """Testo + tastiera del catalogo, con le estensioni installate marcate."""
         catalog = await mornye.fetch_registry_catalog()
-        installed = set(mornye.list_installed_extensions())
+        installed_ids = set(mornye.list_installed_extensions())
 
         if not catalog:
-            await wait_msg.edit_text(
+            return (
                 "⚠️ Impossibile leggere il catalogo `MORNYE_REGISTRIES`.\n"
-                "Usa <code>/ext_install &lt;id&gt;</code>."
+                "Usa <code>/ext_install &lt;id&gt;</code>.",
+                None,
             )
-            return
 
         lines = [
-            f"🧩 <b>Estensioni Mornye</b> (installate: {len(installed)})\n"
-            "Tocca un'estensione per installarla/aggiornarla:\n"
+            f"🧩 <b>Estensioni Mornye</b> (installate: {len(installed_ids)})\n"
+            "Tocca un'estensione per installarla/aggiornarla:"
         ]
         buttons: List[List[InlineKeyboardButton]] = []
         is_admin = _is_admin(user_id)
 
         for ext in catalog[:24]:
-            mark = "✅" if ext.id in installed else "⬇️"
+            mark = "✅" if ext.id in installed_ids else "⬇️"
             lines.append(
                 f"{mark} <b>{_esc(ext.display_name)}</b> (<code>{_esc(ext.id)}</code> v{_esc(ext.version)}) [{_esc(ext.category)}]"
             )
@@ -414,7 +411,17 @@ def build_router(
                 )
 
         kb = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
-        await wait_msg.edit_text("\n".join(lines), reply_markup=kb)
+        return "\n".join(lines), kb
+
+    @router.message(Command("extensions"))
+    async def cmd_extensions(message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else None
+        if not _authorized(user_id):
+            return
+
+        wait_msg = await message.answer("🧩 Carico il catalogo da <b>Mornye-Extension</b>...")
+        text, kb = await _extensions_view(user_id)
+        await wait_msg.edit_text(text, reply_markup=kb)
 
     @router.message(Command("ext_install"))
     async def cmd_ext_install(message: Message, command: CommandObject) -> None:
@@ -507,9 +514,17 @@ def build_router(
         ext_id = callback.data.split(":", 1)[1]
         await callback.answer(f"Installo {ext_id}...")
         ok, msg = await mornye.install_extension(ext_id)
+        prefix = "✅" if ok else "❌"
         if callback.message:
-            prefix = "✅" if ok else "❌"
-            await callback.message.answer(f"{prefix} {_esc(msg)}")
+            # Ricostruisce il catalogo: cosi' la spunta passa subito da ⬇️ a ✅
+            # (prima il messaggio restava identico e sembrava non installata).
+            try:
+                text, kb = await _extensions_view(callback.from_user.id)
+                await callback.message.edit_text(
+                    f"{prefix} {_esc(msg)}\n\n{text}", reply_markup=kb
+                )
+            except Exception:
+                await callback.message.answer(f"{prefix} {_esc(msg)}")
 
     # ------------------------------------------------------------------
     # Messaggi di testo: URL -> scegli Provider/Qualità | Testo -> Ricerca titolo

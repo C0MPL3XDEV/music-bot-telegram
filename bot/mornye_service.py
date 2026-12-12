@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -78,13 +79,14 @@ class MornyeService:
     def get_available_providers(self) -> List[tuple[str, str]]:
         """
         Restituisce la lista di (service_id, label) selezionabili dall'utente:
-        combina quelli configurati in MORNYE_SERVICES + eventuali estensioni installate.
+        combina quelli configurati in MORNYE_SERVICES + le estensioni installate
+        che sono davvero provider di download (spotify-web, utilities, ecc. no).
         """
         ordered: List[str] = list(self.services)
-        for ext_id in self.list_installed_extensions():
-            if ext_id == "utilities":
+        for info in self.list_installed_extension_infos():
+            if info["id"] == "utilities" or not info["download_provider"]:
                 continue
-            svc = f"ext:{ext_id}"
+            svc = f"ext:{info['id']}"
             if svc not in ordered:
                 ordered.append(svc)
 
@@ -134,35 +136,95 @@ class MornyeService:
                     )
         return sorted(catalog.values(), key=lambda x: (x.category, x.display_name.lower()))
 
-    def list_installed_extensions(self) -> List[str]:
-        """Restituisce gli ID delle estensioni installate localmente."""
+    @staticmethod
+    def _installed_id(item: Any) -> Optional[str]:
+        """Estrae l'ID da un InstalledExtension, da un dict o da una stringa."""
+        if isinstance(item, str):
+            return item or None
+        if isinstance(item, dict):
+            value = item.get("id") or item.get("name")
+            return str(value) if value else None
+        for attr in ("id", "name", "ext_id"):
+            value = getattr(item, attr, None)
+            if value:
+                return str(value)
+        return None
+
+    def list_installed_extension_infos(self) -> List[dict]:
+        """
+        Elenca le estensioni installate con i metadati che servono alla UI.
+
+        Nota: `ExtensionManager.list_installed()` restituisce oggetti
+        `InstalledExtension` (con attributo `.name`), NON stringhe e non
+        oggetti con `.id`. Il codice precedente cercava solo `.id`, quindi
+        otteneva sempre una lista vuota: il bot mostrava ogni estensione
+        come "non installata" e non aggiungeva mai i nuovi provider.
+        """
+        infos: List[dict] = []
         try:
             from mornye.extensions import ExtensionManager
 
-            em = ExtensionManager()
-            for method_name in ("list_installed", "list_extensions", "get_installed", "installed"):
-                if hasattr(em, method_name):
-                    attr = getattr(em, method_name)
-                    result = attr() if callable(attr) else attr
-                    if isinstance(result, dict):
-                        return sorted(str(k) for k in result.keys())
-                    if isinstance(result, (list, tuple, set)):
-                        ids: List[str] = []
-                        for item in result:
-                            if isinstance(item, str):
-                                ids.append(item)
-                            elif isinstance(item, dict) and "id" in item:
-                                ids.append(str(item["id"]))
-                            elif hasattr(item, "id"):
-                                ids.append(str(item.id))
-                        return sorted(set(ids))
-        except Exception as exc:
-            logger.debug("Fallback filesystem per lista estensioni: %s", exc)
+            try:
+                em = ExtensionManager(auto_install_downloads=False)
+            except TypeError:
+                em = ExtensionManager()
 
+            for item in em.list_installed():
+                ext_id = self._installed_id(item)
+                if not ext_id:
+                    continue
+                manifest = getattr(item, "manifest", None) or {}
+                types = getattr(item, "types", None)
+                if types is None and isinstance(manifest, dict):
+                    types = manifest.get("type") or []
+                infos.append(
+                    {
+                        "id": ext_id,
+                        "display_name": str(
+                            getattr(item, "display_name", "") or ext_id
+                        ),
+                        "version": str(getattr(item, "version", "") or ""),
+                        "download_provider": "download_provider" in (types or []),
+                    }
+                )
+        except Exception as exc:
+            logger.debug("Lettura estensioni via API fallita (%s), uso il filesystem.", exc)
+
+        if infos:
+            return sorted(infos, key=lambda info: info["id"])
+        return self._installed_infos_from_disk()
+
+    def _installed_infos_from_disk(self) -> List[dict]:
+        """Fallback: legge i manifest dalla cartella delle estensioni."""
         ext_dir = Path.home() / ".mornye" / "extensions"
-        if ext_dir.exists():
-            return sorted(p.name for p in ext_dir.iterdir() if p.is_dir())
-        return []
+        infos: List[dict] = []
+        if not ext_dir.exists():
+            return infos
+
+        for path in sorted(ext_dir.iterdir()):
+            if not path.is_dir() or path.name.startswith("."):
+                continue
+            manifest: Dict[str, Any] = {}
+            manifest_path = path / "manifest.json"
+            if manifest_path.exists():
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except Exception:
+                    manifest = {}
+            types = manifest.get("type") or []
+            infos.append(
+                {
+                    "id": path.name,
+                    "display_name": str(manifest.get("displayName") or path.name),
+                    "version": str(manifest.get("version") or ""),
+                    "download_provider": "download_provider" in types,
+                }
+            )
+        return infos
+
+    def list_installed_extensions(self) -> List[str]:
+        """Restituisce gli ID delle estensioni installate localmente."""
+        return [info["id"] for info in self.list_installed_extension_infos()]
 
     async def install_extension(
         self, ext_id: str, registry_url: Optional[str] = None
@@ -176,7 +238,14 @@ class MornyeService:
             try:
                 from mornye.extensions import ExtensionManager
 
-                em = ExtensionManager()
+                # auto_install_downloads=False: senza, il solo costruttore
+                # sincronizza TUTTO il registry (decine di estensioni) prima
+                # ancora di installare quella richiesta, e il tap sembra
+                # non fare nulla.
+                try:
+                    em = ExtensionManager(auto_install_downloads=False)
+                except TypeError:
+                    em = ExtensionManager()
                 if not hasattr(em, "install"):
                     return False, "ExtensionManager.install non disponibile in questa versione."
 
@@ -187,8 +256,22 @@ class MornyeService:
                 elif target_reg and "registry" in sig.parameters:
                     kwargs["registry"] = target_reg
 
+                before = em.get_installed(ext_id)
+                before_version = getattr(before, "version", None) if before else None
+
                 em.install(ext_id, **kwargs)
-                return True, f"Estensione {ext_id} installata correttamente."
+
+                # Verifica reale: prima si diceva "installata" a prescindere.
+                after = em.get_installed(ext_id)
+                if after is None:
+                    return False, (
+                        f"Installazione di {ext_id} non confermata: "
+                        "l'estensione non risulta presente dopo l'installazione."
+                    )
+                version = getattr(after, "version", "") or "?"
+                if before_version == version:
+                    return True, f"Estensione {ext_id} già presente (v{version})."
+                return True, f"Estensione {ext_id} installata correttamente (v{version})."
             except Exception as exc:
                 return False, f"Errore installazione {ext_id}: {exc}"
 
