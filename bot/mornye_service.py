@@ -293,59 +293,77 @@ class MornyeService:
     # ------------------------------------------------------------------
     # Ricerca per titolo (Brani)
     # ------------------------------------------------------------------
-    async def search(self, query: str, limit: int = 8) -> List[SearchItem]:
+    async def search(self, query: str, limit: int = 8, offset: int = 0) -> List[SearchItem]:
         """
         Cerca brani per titolo/artista:
         1. Deezer public API (connessione diretta, perché Deezer blocca IP WARP con 403)
         2. Fallback automatico su iTunes Search API (Apple Music)
         """
         try:
-            items = await self._search_deezer(query, limit=limit)
+            items = await self._search_deezer(query, limit=limit, offset=offset)
             if items:
                 return items
         except Exception as exc:
             logger.warning("Ricerca Deezer fallita (%s), uso fallback iTunes...", exc)
 
-        return await self._search_itunes(query, limit=limit)
+        return await self._search_itunes(query, limit=limit, offset=offset)
 
-    async def _search_deezer(self, query: str, limit: int = 8) -> List[SearchItem]:
+    @staticmethod
+    def _deezer_item(entry: dict) -> SearchItem:
+        artist_name = (entry.get("artist") or {}).get("name", "Artista sconosciuto")
+        album_title = (entry.get("album") or {}).get("title", "")
+        cover = (entry.get("album") or {}).get("cover_medium", "")
+        return SearchItem(
+            id=str(entry.get("id", "")),
+            title=str(entry.get("title", "Senza titolo")),
+            artist=str(artist_name),
+            album=str(album_title),
+            item_type="track",
+            url=str(entry.get("link", "")),
+            duration_sec=int(entry.get("duration") or 0),
+            cover_url=str(cover),
+            source="deezer",
+        )
+
+    async def _search_deezer(
+        self, query: str, limit: int = 8, offset: int = 0
+    ) -> List[SearchItem]:
         url = "https://api.deezer.com/search/track"
         results: List[SearchItem] = []
 
         # trust_env=False evita che api.deezer.com passi dal proxy WARP (che riceve 403)
+        params: Dict[str, Any] = {"q": query, "limit": limit}
+        if offset > 0:
+            params["index"] = offset
         async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
-            resp = await client.get(url, params={"q": query, "limit": limit})
+            resp = await client.get(url, params=params)
             resp.raise_for_status()
             data = resp.json()
 
         for entry in data.get("data", []):
-            artist_name = (entry.get("artist") or {}).get("name", "Artista sconosciuto")
-            album_title = (entry.get("album") or {}).get("title", "")
-            cover = (entry.get("album") or {}).get("cover_medium", "")
-            results.append(
-                SearchItem(
-                    id=str(entry.get("id", "")),
-                    title=str(entry.get("title", "Senza titolo")),
-                    artist=str(artist_name),
-                    album=str(album_title),
-                    item_type="track",
-                    url=str(entry.get("link", "")),
-                    duration_sec=int(entry.get("duration") or 0),
-                    cover_url=str(cover),
-                    source="deezer",
-                )
-            )
+            results.append(self._deezer_item(entry))
         return results
 
-    async def _search_itunes(self, query: str, limit: int = 8) -> List[SearchItem]:
+    async def charts(self, limit: int = 10) -> List[SearchItem]:
+        """I brani più ascoltati del momento (classifica Deezer)."""
+        url = "https://api.deezer.com/chart/0/tracks"
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+            resp = await client.get(url, params={"limit": limit})
+            resp.raise_for_status()
+            data = resp.json()
+        return [self._deezer_item(entry) for entry in data.get("data", [])]
+
+    async def _search_itunes(
+        self, query: str, limit: int = 8, offset: int = 0
+    ) -> List[SearchItem]:
         url = "https://itunes.apple.com/search"
         results: List[SearchItem] = []
 
+        params: Dict[str, Any] = {"term": query, "entity": "song", "limit": limit}
+        if offset > 0:
+            params["offset"] = offset
         async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
-            resp = await client.get(
-                url,
-                params={"term": query, "entity": "song", "limit": limit},
-            )
+            resp = await client.get(url, params=params)
             resp.raise_for_status()
             data = resp.json()
 

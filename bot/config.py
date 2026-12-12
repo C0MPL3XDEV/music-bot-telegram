@@ -47,6 +47,10 @@ class Settings:
     max_concurrent_downloads: int = 2
     keep_files_on_server: bool = False
     telegram_max_mb: float = 49.0
+    send_lyrics: bool = True
+    db_path: Path = field(
+        default_factory=lambda: Path.home() / ".mornye" / "bot.sqlite3"
+    )
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -99,6 +103,13 @@ class Settings:
                 os.getenv("KEEP_FILES_ON_SERVER", "false"), default=False
             ),
             telegram_max_mb=float(os.getenv("TELEGRAM_MAX_MB", "49.0")),
+            send_lyrics=_parse_bool(os.getenv("SEND_LYRICS", "true"), default=True),
+            db_path=Path(
+                os.getenv(
+                    "BOT_DB_PATH",
+                    str(Path.home() / ".mornye" / "bot.sqlite3"),
+                )
+            ),
         )
 
     def is_allowed(self, user_id: int) -> bool:

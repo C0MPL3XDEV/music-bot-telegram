@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import shutil
+import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -21,13 +22,18 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
     Message,
 )
 from dotenv import load_dotenv
 
 from .config import Settings
+from .lyrics import fetch_lyrics
 from .mornye_service import MornyeService, SearchItem
 from .queue_manager import DownloadQueueManager
+from .storage import BotStorage
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,6 +47,11 @@ QUALITY_OPTIONS = [
     ("HIGH", "🎧 HIGH (320 kbps)"),
     ("STANDARD", "📱 STANDARD (128 kbps)"),
 ]
+
+PAGE_SIZE = 8
+# Deezer ignora/duplica i risultati con `index` (index=8 restituisce la coda
+# della pagina 0): scarichiamo una volta sola e paginiamo in locale.
+SEARCH_FETCH = 50
 
 
 class LRUCache(OrderedDict):
@@ -89,13 +100,47 @@ async def _fetch_cover_bytes(cover_url: str) -> Optional[BufferedInputFile]:
         return None
 
 
+def _read_tags(path: Path) -> tuple[str, str, str, int]:
+    """Legge i tag ID3/Vorbis (tramite mutagen) da un file audio."""
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(str(path), easy=True)
+        if audio is None:
+            return "", "", "", 0
+        title = str((audio.get("title") or [""])[0] or "")
+        artist = str((audio.get("artist") or [""])[0] or "")
+        album = str((audio.get("album") or [""])[0] or "")
+        length = int(getattr(audio.info, "length", 0) or 0)
+        return title, artist, album, length
+    except Exception:
+        return "", "", "", 0
+
+
 def build_router(
     settings: Settings,
     mornye: MornyeService,
     queue: DownloadQueueManager,
+    storage: BotStorage,
 ) -> Router:
     router = Router()
     track_cache = LRUCache(maxsize=300)
+    page_cache: "OrderedDict[str, tuple[str, int]]" = OrderedDict()
+    search_cache: "OrderedDict[str, List[SearchItem]]" = OrderedDict()
+    started_at = time.monotonic()
+
+    def _page_token(query: str, offset: int) -> str:
+        token = uuid.uuid4().hex[:10]
+        page_cache[token] = (query, offset)
+        while len(page_cache) > 200:
+            page_cache.popitem(last=False)
+        return token
+
+    def _safe_filename(name: str, fallback: str = "lyrics") -> str:
+        cleaned = "".join(
+            ch for ch in (name or "") if ch.isalnum() or ch in " -_().'"
+        ).strip()
+        return (cleaned or fallback)[:80]
 
     def _authorized(user_id: Optional[int]) -> bool:
         return user_id is not None and settings.is_allowed(user_id)
@@ -186,6 +231,29 @@ def build_router(
         else:
             await target.answer(text, reply_markup=kb)
 
+    async def _send_lyrics(message: Message, item: SearchItem) -> None:
+        if item.title.startswith("http") or item.artist in ("", "Link diretto"):
+            return
+        try:
+            synced, plain = await fetch_lyrics(
+                item.artist, item.title, item.album, item.duration_sec
+            )
+        except Exception as exc:
+            logger.debug("Lyrics non disponibili: %s", exc)
+            return
+        text = synced or plain
+        if not text:
+            return
+        ext = "lrc" if synced else "txt"
+        filename = (
+            f"{_safe_filename(item.artist)} - {_safe_filename(item.title)}.{ext}"
+        )
+        caption = "📝 Testo sincronizzato (.lrc)" if synced else "📝 Testo del brano"
+        await message.answer_document(
+            document=BufferedInputFile(text.encode("utf-8"), filename=filename),
+            caption=caption,
+        )
+
     async def _run_download_and_send(
         message: Message,
         item: SearchItem,
@@ -229,13 +297,47 @@ def build_router(
             return
 
         try:
+            total = len(result.files)
             await status_msg.edit_text(
-                f"📤 Invio {len(result.files)} file audio su Telegram...\n"
+                f"📤 Invio {total} file audio su Telegram...\n"
                 f"<b>{_esc(label)}</b>"
             )
             thumb = await _fetch_cover_bytes(item.cover_url)
 
-            for audio_path in result.files:
+            # Link incollato (titolo = URL): recupera i metadati dal file scaricato
+            send_title, send_artist, send_album, send_duration = (
+                item.title,
+                item.artist,
+                item.album,
+                item.duration_sec,
+            )
+            if (not send_title or send_title.startswith("http")) and total == 1:
+                tag_title, tag_artist, tag_album, tag_duration = _read_tags(
+                    result.files[0]
+                )
+                send_title = tag_title or Path(item.url).name or result.files[0].stem
+                send_artist = tag_artist or send_artist
+                send_album = tag_album or send_album
+                send_duration = tag_duration or send_duration
+
+            fav_token = uuid.uuid4().hex[:8]
+            track_cache.put(fav_token, item)
+            fav_kb = (
+                InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="⭐ Salva nei preferiti",
+                                callback_data=f"fav:{fav_token}",
+                            )
+                        ]
+                    ]
+                )
+                if total == 1
+                else None
+            )
+
+            for index, audio_path in enumerate(result.files, start=1):
                 if message.bot:
                     await message.bot.send_chat_action(
                         chat_id=message.chat.id, action=ChatAction.UPLOAD_VOICE
@@ -244,21 +346,65 @@ def build_router(
                 send_path, note = await mornye.ensure_telegram_size(audio_path)
                 size_mb = send_path.stat().st_size / (1024 * 1024)
                 ext_label = send_path.suffix.lstrip(".").upper()
-                caption = (
-                    f"🎵 <b>{_esc(item.title)}</b> — {_esc(item.artist)}\n"
-                    f"Provider: <code>{_esc(provider_label)}</code> | "
-                    f"Qualità: <code>{_esc(quality)}</code> ({ext_label}, {size_mb:.1f} MB)"
-                )
-                if note:
-                    caption += f"\nℹ️ {_esc(note)}"
+
+                if total == 1:
+                    caption = (
+                        f"🎵 <b>{_esc(send_title)}</b> — {_esc(send_artist)}\n"
+                        f"Provider: <code>{_esc(provider_label)}</code> | "
+                        f"Qualità: <code>{_esc(quality)}</code> ({ext_label}, {size_mb:.1f} MB)"
+                    )
+                    if note:
+                        caption += f"\nℹ️ {_esc(note)}"
+                    audio_kwargs: Dict[str, object] = {
+                        "title": send_title or audio_path.stem,
+                        "performer": send_artist or None,
+                        "duration": send_duration or None,
+                    }
+                    markup = fav_kb
+                else:
+                    # Album/playlist: caption per file, metadati ID3 del file
+                    caption = (
+                        f"🎵 <b>{_esc(audio_path.stem)}</b>\n"
+                        f"📀 {index}/{total} · {_esc(provider_label)} · "
+                        f"{_esc(quality)} ({ext_label}, {size_mb:.1f} MB)"
+                    )
+                    if note:
+                        caption += f"\nℹ️ {_esc(note)}"
+                    audio_kwargs = {}
+                    markup = None
 
                 await message.answer_audio(
                     audio=FSInputFile(send_path),
                     caption=caption,
-                    title=item.title or audio_path.stem,
-                    performer=item.artist or None,
-                    duration=item.duration_sec or None,
                     thumbnail=thumb,
+                    reply_markup=markup,
+                    **audio_kwargs,
+                )
+
+            storage.add_history(
+                user_id=user_id,
+                title=send_title,
+                artist=send_artist,
+                album=send_album,
+                url=item.url,
+                provider=provider_label,
+                quality=quality,
+            )
+
+            if total == 1 and settings.send_lyrics:
+                await _send_lyrics(
+                    message,
+                    SearchItem(
+                        id=item.id,
+                        title=send_title,
+                        artist=send_artist,
+                        album=send_album,
+                        item_type=item.item_type,
+                        url=item.url,
+                        duration_sec=send_duration,
+                        cover_url=item.cover_url,
+                        source=item.source,
+                    ),
                 )
 
             await status_msg.delete()
@@ -271,22 +417,11 @@ def build_router(
             if result.job_dir and result.job_dir.exists() and not settings.keep_files_on_server:
                 shutil.rmtree(result.job_dir, ignore_errors=True)
 
-    async def _render_search(target: Message, query: str) -> None:
-        wait_msg = await target.answer(f"🔎 Cerco: <b>{_esc(query)}</b>...")
-
-        try:
-            items = await mornye.search(query, limit=8)
-        except Exception as exc:
-            await wait_msg.edit_text(f"❌ Errore ricerca: <code>{_esc(str(exc))}</code>")
-            return
-
-        if not items:
-            await wait_msg.edit_text(f"Nessun brano trovato per <b>{_esc(query)}</b>.")
-            return
-
-        lines = [f"🎵 Risultati per <b>{_esc(query)}</b> — seleziona la canzone:\n"]
+    def _track_list(
+        items: List[SearchItem],
+    ) -> tuple[List[str], List[List[InlineKeyboardButton]]]:
+        lines: List[str] = []
         buttons: List[List[InlineKeyboardButton]] = []
-
         for idx, item in enumerate(items, start=1):
             token = uuid.uuid4().hex[:8]
             track_cache.put(token, item)
@@ -295,13 +430,83 @@ def build_router(
             lines.append(
                 f"{idx}. <b>{_esc(item.title)}</b> — {_esc(item.artist)}{dur_str}"
             )
-            btn_text = f"{idx}. {item.title[:28]} — {item.artist[:18]}"
             buttons.append(
-                [InlineKeyboardButton(text=btn_text, callback_data=f"sel:{token}")]
+                [
+                    InlineKeyboardButton(
+                        text=f"{idx}. {item.title[:28]} — {item.artist[:18]}",
+                        callback_data=f"sel:{token}",
+                    )
+                ]
             )
+        return lines, buttons
+
+    async def _render_search(
+        target: Message, query: str, offset: int = 0, edit: bool = False
+    ) -> None:
+        if edit:
+            wait_msg = target
+        else:
+            wait_msg = await target.answer(f"🔎 Cerco: <b>{_esc(query)}</b>...")
+
+        items_all = search_cache.get(query)
+        if items_all is None:
+            try:
+                fetched = await mornye.search(query, limit=SEARCH_FETCH)
+            except Exception as exc:
+                await wait_msg.edit_text(
+                    f"❌ Errore ricerca: <code>{_esc(str(exc))}</code>"
+                )
+                return
+            # Deezer a volte ripete lo stesso brano: dedupe per id.
+            unique: List[SearchItem] = []
+            seen: set[str] = set()
+            for entry in fetched:
+                key = entry.id or entry.url
+                if key in seen:
+                    continue
+                seen.add(key)
+                unique.append(entry)
+            items_all = unique
+            search_cache[query] = items_all
+            while len(search_cache) > 50:
+                search_cache.popitem(last=False)
+
+        if not items_all:
+            await wait_msg.edit_text(f"Nessun brano trovato per <b>{_esc(query)}</b>.")
+            return
+
+        if offset >= len(items_all):
+            offset = max(0, (len(items_all) - 1) // PAGE_SIZE * PAGE_SIZE)
+
+        items = items_all[offset : offset + PAGE_SIZE]
+        page = offset // PAGE_SIZE + 1
+        pages = (len(items_all) + PAGE_SIZE - 1) // PAGE_SIZE
+        lines, buttons = _track_list(items)
+        header = (
+            f"🎵 Risultati per <b>{_esc(query)}</b> — pagina {page}/{pages}\n"
+            "Seleziona la canzone:\n"
+        )
+
+        nav: List[InlineKeyboardButton] = []
+        if offset > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text="⬅️",
+                    callback_data=f"pg:{_page_token(query, max(0, offset - PAGE_SIZE))}",
+                )
+            )
+        if offset + PAGE_SIZE < len(items_all):
+            nav.append(
+                InlineKeyboardButton(
+                    text="➡️",
+                    callback_data=f"pg:{_page_token(query, offset + PAGE_SIZE)}",
+                )
+            )
+        if nav:
+            buttons.append(nav)
 
         await wait_msg.edit_text(
-            "\n".join(lines),
+            header + "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
 
@@ -321,14 +526,20 @@ def build_router(
             "<b>Come usarlo:</b>\n"
             "1. Scrivi direttamente il <b>titolo</b> (o usa <code>/search titolo</code>), "
             "oppure incolla un link (Spotify, Tidal, Qobuz, Deezer, ecc.)\n"
-            "2. Tocca la canzone che vuoi\n"
+            "2. Tocca la canzone che vuoi (⬅️ ➡️ per cambiare pagina)\n"
             "3. Scegli il <b>provider</b> (Tidal, Qobuz, Deezer, Auto)\n"
             "4. Scegli la <b>qualità</b> (HI-RES, LOSSLESS, HIGH, STANDARD)\n\n"
             "<b>Comandi:</b>\n"
             "<code>/search &lt;titolo&gt;</code> — Cerca un brano\n"
+            "<code>/discover</code> — Top brani del momento\n"
+            "<code>/history</code> — Ultimi download (🔁 per riscaricarli)\n"
+            "<code>/favorites</code> — I tuoi preferiti\n"
+            "<code>/stats</code> — Statistiche del bot\n"
             "<code>/extensions</code> — Gestisci estensioni Mornye\n"
             "<code>/ext_install &lt;id&gt;</code> — Installa un'estensione\n"
-            "<code>/status</code> — Stato bot, estensioni e coda"
+            "<code>/status</code> — Stato bot, estensioni e coda\n\n"
+            "💡 Funziona anche <b>inline</b>: scrivi <code>@nomebot titolo</code> "
+            "in qualsiasi chat e scegli il brano."
         )
         await message.answer(text)
 
@@ -557,6 +768,254 @@ def build_router(
         if len(text) >= 2:
             await _render_search(message, text)
 
+    # ------------------------------------------------------------------
+    # Paginazione, classifica, cronologia, preferiti, statistiche, inline
+    # ------------------------------------------------------------------
+    @router.callback_query(F.data.startswith("pg:"))
+    async def cb_page(callback: CallbackQuery) -> None:
+        if not _authorized(callback.from_user.id):
+            await callback.answer("Non autorizzato", show_alert=True)
+            return
+        page = page_cache.get(callback.data.split(":", 1)[1])
+        if not page:
+            await callback.answer("Pagina scaduta, ripeti la ricerca.", show_alert=True)
+            return
+        await callback.answer()
+        if callback.message:
+            await _render_search(callback.message, page[0], offset=page[1], edit=True)
+
+    @router.message(Command("discover"))
+    async def cmd_discover(message: Message) -> None:
+        if not _authorized(message.from_user.id if message.from_user else None):
+            return
+        wait_msg = await message.answer("🔥 Carico la classifica del momento...")
+        try:
+            items = await mornye.charts(limit=10)
+        except Exception as exc:
+            await wait_msg.edit_text(
+                f"❌ Errore classifica: <code>{_esc(str(exc))}</code>"
+            )
+            return
+        if not items:
+            await wait_msg.edit_text("Nessun brano disponibile al momento.")
+            return
+        lines, buttons = _track_list(items)
+        await wait_msg.edit_text(
+            "🔥 <b>Top brani del momento</b> (Deezer)\nSeleziona una canzone:\n"
+            + "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+
+    @router.message(Command("history"))
+    async def cmd_history(message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else None
+        if user_id is None or not _authorized(user_id):
+            return
+        rows = storage.history(user_id, 10)
+        if not rows:
+            await message.answer(
+                "🕘 Nessun download in cronologia. Scarica qualcosa e riprova!"
+            )
+            return
+
+        lines = ["🕘 <b>Ultimi download</b>\n"]
+        buttons: List[List[InlineKeyboardButton]] = []
+        for idx, row in enumerate(rows, start=1):
+            when = time.strftime("%d/%m %H:%M", time.localtime(row["created_at"]))
+            lines.append(
+                f"{idx}. <b>{_esc(row['title'])}</b> — {_esc(row['artist'])} "
+                f"· <i>{when}</i>"
+            )
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🔁 {row['title'][:32]}",
+                        callback_data=f"histdl:{row['id']}",
+                    )
+                ]
+            )
+        await message.answer(
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+
+    @router.callback_query(F.data.startswith("histdl:"))
+    async def cb_history_download(callback: CallbackQuery) -> None:
+        if not _authorized(callback.from_user.id):
+            await callback.answer("Non autorizzato", show_alert=True)
+            return
+        try:
+            row_id = int(callback.data.split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Voce non valida", show_alert=True)
+            return
+        row = storage.history_item(callback.from_user.id, row_id)
+        if not row:
+            await callback.answer("Voce non trovata", show_alert=True)
+            return
+        item = SearchItem(
+            id=f"hist{row['id']}",
+            title=row["title"],
+            artist=row["artist"],
+            album=row["album"],
+            item_type="track",
+            url=row["url"],
+        )
+        token = uuid.uuid4().hex[:8]
+        track_cache.put(token, item)
+        await callback.answer()
+        if callback.message:
+            await _show_provider_step(callback.message, token, edit=False)
+
+    @router.message(Command("favorites", "preferiti"))
+    async def cmd_favorites(message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else None
+        if user_id is None or not _authorized(user_id):
+            return
+        rows = storage.favorites(user_id, 20)
+        if not rows:
+            await message.answer(
+                "⭐ Nessun preferito. Dopo un download tocca <b>⭐ Salva nei preferiti</b>."
+            )
+            return
+
+        lines = ["⭐ <b>I tuoi preferiti</b>\n"]
+        buttons: List[List[InlineKeyboardButton]] = []
+        for idx, row in enumerate(rows, start=1):
+            lines.append(
+                f"{idx}. <b>{_esc(row['title'])}</b> — {_esc(row['artist'])}"
+            )
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🔁 {row['title'][:30]}",
+                        callback_data=f"favdl:{row['id']}",
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑",
+                        callback_data=f"favrm:{row['id']}",
+                    ),
+                ]
+            )
+        await message.answer(
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+
+    @router.callback_query(F.data.startswith("favdl:"))
+    async def cb_favorite_download(callback: CallbackQuery) -> None:
+        if not _authorized(callback.from_user.id):
+            await callback.answer("Non autorizzato", show_alert=True)
+            return
+        try:
+            row_id = int(callback.data.split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Voce non valida", show_alert=True)
+            return
+        row = storage.favorite_item(callback.from_user.id, row_id)
+        if not row:
+            await callback.answer("Preferito non trovato", show_alert=True)
+            return
+        item = SearchItem(
+            id=f"fav{row['id']}",
+            title=row["title"],
+            artist=row["artist"],
+            album=row["album"],
+            item_type="track",
+            url=row["url"],
+        )
+        token = uuid.uuid4().hex[:8]
+        track_cache.put(token, item)
+        await callback.answer()
+        if callback.message:
+            await _show_provider_step(callback.message, token, edit=False)
+
+    @router.callback_query(F.data.startswith("favrm:"))
+    async def cb_favorite_remove(callback: CallbackQuery) -> None:
+        if not _authorized(callback.from_user.id):
+            await callback.answer("Non autorizzato", show_alert=True)
+            return
+        try:
+            row_id = int(callback.data.split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Voce non valida", show_alert=True)
+            return
+        removed = storage.remove_favorite(callback.from_user.id, row_id)
+        await callback.answer(
+            "🗑 Rimosso dai preferiti" if removed else "Già rimosso", show_alert=False
+        )
+
+    @router.callback_query(F.data.startswith("fav:"))
+    async def cb_favorite_add(callback: CallbackQuery) -> None:
+        if not _authorized(callback.from_user.id):
+            await callback.answer("Non autorizzato", show_alert=True)
+            return
+        item = track_cache.get(callback.data.split(":", 1)[1])
+        if not item:
+            await callback.answer("Selezione scaduta", show_alert=True)
+            return
+        added = storage.add_favorite(
+            callback.from_user.id, item.title, item.artist, item.album, item.url
+        )
+        await callback.answer(
+            "⭐ Aggiunto ai preferiti" if added else "Già nei preferiti",
+            show_alert=False,
+        )
+
+    @router.message(Command("stats"))
+    async def cmd_stats(message: Message) -> None:
+        if not _authorized(message.from_user.id if message.from_user else None):
+            return
+        stats = storage.stats()
+        uptime = int(time.monotonic() - started_at)
+        hours, rem = divmod(uptime, 3600)
+        minutes, seconds = divmod(rem, 60)
+        top = "\n".join(
+            f"  {idx}. {_esc(artist)} — {count}"
+            for idx, (artist, count) in enumerate(stats["top_artists"], start=1)
+        ) or "  —"
+        text = (
+            "📈 <b>Statistiche</b>\n\n"
+            f"<b>Download totali:</b> {stats['total']}\n"
+            f"<b>Ultime 24h:</b> {stats['today']} · <b>7 giorni:</b> {stats['week']}\n"
+            f"<b>Utenti:</b> {stats['users']} · <b>Preferiti:</b> {stats['favorites']}\n"
+            f"<b>Sessione:</b> {queue.completed_count} completati / "
+            f"{queue.failed_count} errori\n"
+            f"<b>Uptime:</b> {hours}h {minutes}m {seconds}s\n\n"
+            "<b>Artisti più scaricati:</b>\n" + top
+        )
+        await message.answer(text)
+
+    @router.inline_query()
+    async def inline_search(inline_query: InlineQuery) -> None:
+        if not _authorized(inline_query.from_user.id):
+            await inline_query.answer([], cache_time=0, is_personal=True)
+            return
+        query = (inline_query.query or "").strip()
+        if len(query) < 2:
+            await inline_query.answer([], cache_time=0, is_personal=True)
+            return
+        try:
+            items = await mornye.search(query, limit=10)
+        except Exception:
+            await inline_query.answer([], cache_time=0, is_personal=True)
+            return
+
+        results: List[InlineQueryResultArticle] = []
+        for item in items:
+            results.append(
+                InlineQueryResultArticle(
+                    id=item.id or uuid.uuid4().hex[:10],
+                    title=f"{item.title} — {item.artist}",
+                    description=(item.album or "Deezer")[:120],
+                    thumbnail_url=item.cover_url or None,
+                    input_message_content=InputTextMessageContent(
+                        message_text=item.url
+                    ),
+                )
+            )
+        await inline_query.answer(results, cache_time=30, is_personal=True)
+
     return router
 
 
@@ -569,6 +1028,7 @@ async def main() -> None:
         download_root=settings.download_dir,
         max_concurrent=settings.max_concurrent_downloads,
     )
+    storage = BotStorage(settings.db_path)
 
     logger.info("Bootstrap estensioni Mornye...")
     bootstrap_logs = await mornye.bootstrap_extensions()
@@ -580,12 +1040,16 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
-    dp.include_router(build_router(settings, mornye, queue))
+    dp.include_router(build_router(settings, mornye, queue, storage))
 
     await bot.set_my_commands(
         [
             BotCommand(command="start", description="Avvia il bot e mostra guida"),
             BotCommand(command="search", description="Cerca un brano per titolo"),
+            BotCommand(command="discover", description="Top brani del momento"),
+            BotCommand(command="history", description="Ultimi download"),
+            BotCommand(command="favorites", description="I tuoi preferiti"),
+            BotCommand(command="stats", description="Statistiche del bot"),
             BotCommand(command="extensions", description="Gestisci estensioni Mornye"),
             BotCommand(command="status", description="Stato bot, provider e coda"),
         ]
