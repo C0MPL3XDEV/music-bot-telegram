@@ -45,6 +45,7 @@ docker compose logs -f bot
 | `/history` | Ultimi 10 download, con 🔁 per riscaricarli |
 | `/favorites` | Preferiti salvati, con 🔁 download e 🗑 rimozione |
 | `/stats` | Statistiche del bot |
+| `/whoami` | Mostra il tuo ID Telegram e se sei autorizzato |
 | `/extensions` | Catalogo `Mornye-Extension` con installazione/aggiornamento con un tap |
 | `/ext_install <id>` | Installa un'estensione specifica (es. `/ext_install tidal-web`) |
 | `/status` | Stato provider, estensioni installate, coda e spazio disco |

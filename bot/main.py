@@ -143,7 +143,10 @@ def build_router(
         return (cleaned or fallback)[:80]
 
     def _authorized(user_id: Optional[int]) -> bool:
-        return user_id is not None and settings.is_allowed(user_id)
+        allowed = user_id is not None and settings.is_allowed(user_id)
+        if user_id is not None and not allowed:
+            logger.info("Accesso negato: user_id=%s", user_id)
+        return allowed
 
     def _is_admin(user_id: Optional[int]) -> bool:
         return user_id is not None and settings.is_admin(user_id)
@@ -513,10 +516,29 @@ def build_router(
     # ------------------------------------------------------------------
     # Comandi base
     # ------------------------------------------------------------------
+    @router.message(Command("whoami", "id"))
+    async def cmd_whoami(message: Message) -> None:
+        user = message.from_user
+        if not user:
+            return
+        status = "✅ autorizzato" if settings.is_allowed(user.id) else "⛔ non autorizzato"
+        username = f" (@{_esc(user.username)})" if user.username else ""
+        await message.answer(
+            f"🆔 Il tuo ID Telegram: <code>{user.id}</code>{username}\n"
+            f"Stato: {status}\n\n"
+            "Se non sei autorizzato, manda questo ID all'admin."
+        )
+
     @router.message(Command("start", "help"))
     async def cmd_start(message: Message) -> None:
-        if not _authorized(message.from_user.id if message.from_user else None):
-            await message.answer("⛔ Non sei autorizzato a usare questo bot.")
+        user = message.from_user
+        if user is None or not settings.is_allowed(user.id):
+            uid = user.id if user else "?"
+            await message.answer(
+                "⛔ Non sei autorizzato a usare questo bot.\n"
+                f"Il tuo ID Telegram è: <code>{uid}</code>\n"
+                "Mandalo all'admin per farti aggiungere."
+            )
             return
 
         text = (
